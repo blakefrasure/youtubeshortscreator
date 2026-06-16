@@ -6,6 +6,49 @@ from shorts_creator.domain.models import YouTubeShortWithSpeech, Speech
 log = logging.getLogger(__name__)
 
 
+def merge_and_pad_segments(
+    speech_segments: list,
+    video_start: float,
+    video_end: float,
+    padding: float = 0.15,
+) -> list[tuple[float, float]]:
+    """Get active speech ranges, pad them by 0.15s, and merge any overlaps."""
+    raw_ranges = []
+    for seg in speech_segments:
+        start_t = getattr(seg, "start_time", None)
+        if start_t is None and isinstance(seg, dict):
+            start_t = seg.get("start_time")
+        
+        end_t = getattr(seg, "end_time", None)
+        if end_t is None and isinstance(seg, dict):
+            end_t = seg.get("end_time")
+            
+        if start_t is None or end_t is None:
+            continue
+            
+        start = max(video_start, start_t - padding)
+        end = min(video_end, end_t + padding)
+        if start < end:
+            raw_ranges.append((start, end))
+            
+    if not raw_ranges:
+        return [(video_start, video_end)]
+        
+    # Merge overlapping/touching ranges
+    raw_ranges.sort(key=lambda x: x[0])
+    merged_ranges = []
+    current_start, current_end = raw_ranges[0]
+    for start, end in raw_ranges[1:]:
+        if start <= current_end:
+            current_end = max(current_end, end)
+        else:
+            merged_ranges.append((current_start, current_end))
+            current_start, current_end = start, end
+    merged_ranges.append((current_start, current_end))
+    
+    return merged_ranges
+
+
 def create_subtitle_file(
     speech: Speech, start_time: float, end_time: float, output_path: Path
 ) -> Path:
@@ -25,34 +68,43 @@ def cut_video_segment_with_effects(
     start_time: float,
     end_time: float,
     debug: bool,
+    speech_segments: list = None,
+    remove_silence: bool = False,
+    remove_silence_padding: float = 0.05,
 ) -> Path:
-    """Cut a clean video segment only.
-
-    Effects and formatting to 9:16 are applied later in video_effecter.
-    """
+    """Cut a clean video segment, optionally stripping silences (jump cuts)."""
     try:
-
-        # Ensure output directory exists
         output_video.parent.mkdir(parents=True, exist_ok=True)
-
-        # Accurate cut with black frame removal
-        duration = end_time - start_time
-
-        # Use more precise seeking and add black frame detection
         input_stream = ffmpeg.input(str(input_video))
 
-        # Apply precise trimming with black frame removal
-        video = input_stream.video.filter(
-            "trim", start=start_time, duration=duration
-        ).filter(
-            "setpts", "PTS-STARTPTS"
-        )  # Reset timestamps to avoid black frames
-
-        audio = input_stream.audio.filter(
-            "atrim", start=start_time, duration=duration
-        ).filter(
-            "asetpts", "PTS-STARTPTS"
-        )  # Reset audio timestamps
+        if remove_silence and speech_segments:
+            log.info(f"Cutting video with silence removal (jump cuts) for {output_video.name}")
+            active_ranges = merge_and_pad_segments(speech_segments, start_time, end_time, padding=remove_silence_padding)
+            
+            clips = []
+            for start, end in active_ranges:
+                duration = end - start
+                v_seg = input_stream.video.filter("trim", start=start, duration=duration).filter("setpts", "PTS-STARTPTS")
+                a_seg = input_stream.audio.filter("atrim", start=start, duration=duration).filter("asetpts", "PTS-STARTPTS")
+                clips.extend([v_seg, a_seg])
+            
+            # Concatenate speech segments
+            merged = ffmpeg.concat(*clips, v=1, a=1).node
+            video = merged[0]
+            audio = merged[1]
+        else:
+            # Accurate cut of single continuous segment
+            duration = end_time - start_time
+            video = input_stream.video.filter(
+                "trim", start=start_time, duration=duration
+            ).filter(
+                "setpts", "PTS-STARTPTS"
+            )
+            audio = input_stream.audio.filter(
+                "atrim", start=start_time, duration=duration
+            ).filter(
+                "asetpts", "PTS-STARTPTS"
+            )
 
         output_stream = ffmpeg.output(
             video,
@@ -64,12 +116,11 @@ def cut_video_segment_with_effects(
         )
 
         ffmpeg.run(output_stream, overwrite_output=True, quiet=not debug)
-
         return output_video
 
     except ffmpeg.Error as e:
         log.error(
-            f"FFmpeg error: stdout={e.stdout.decode()}, stderr={e.stderr.decode()}"
+            f"FFmpeg error: stdout={e.stdout.decode() if e.stdout else ''}, stderr={e.stderr.decode() if e.stderr else ''}"
         )
         raise
     except Exception as e:
@@ -84,10 +135,13 @@ def create_short_video(
     short_index: int,
     debug: bool,
     refresh: bool,
+    remove_silence: bool = False,
+    remove_silence_padding: float = 0.05,
+    suffix: str = "",
 ) -> Path:
     """Create an enhanced short video from a YouTubeShort analysis result."""
     output_filename = (
-        f"short_{short_index + 1}_{short.start_time:.0f}s-{short.end_time:.0f}s.mp4"
+        f"short_{short_index + 1}_{short.start_time:.0f}s-{short.end_time:.0f}s{suffix}.mp4"
     )
     output_path = output_dir / output_filename
 
@@ -101,4 +155,7 @@ def create_short_video(
         start_time=short.start_time,
         end_time=short.end_time,
         debug=debug,
+        speech_segments=short.speech,
+        remove_silence=remove_silence,
+        remove_silence_padding=remove_silence_padding,
     )

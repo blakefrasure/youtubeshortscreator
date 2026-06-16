@@ -57,6 +57,10 @@ class YouTubeShortWithSpeech(YouTubeShort):
     end_time: float = Field(
         description="End time in seconds from the beginning of the audio"
     )
+    crop_x_percent: int = Field(
+        default=50,
+        description="Horizontal crop offset percent (0 to 100)"
+    )
 
 class YouTubeShortsRecommendation(BaseModel):
     shorts: list[YouTubeShortWithSpeech] = Field(

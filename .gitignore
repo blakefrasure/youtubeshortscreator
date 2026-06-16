@@ -12,3 +12,6 @@ data/
 .env
 .DS_Store
 shorts-creator/
+*.mp4
+*.mp3
+*.m4a

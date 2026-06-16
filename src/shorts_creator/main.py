@@ -26,8 +26,9 @@ def process_shorts_with_progress(
     videos_output_dir: Path,
     youtube_service: Optional[YouTubeService] = None,
 ):
+    num_strategies = 2 if settings.video_effect_strategy == VideoEffectsStrategy.BOTH else 1
     with tqdm(
-        total=len(recommendation.shorts),
+        total=len(recommendation.shorts) * num_strategies,
         desc="Processing shorts",
         unit="short",
         dynamic_ncols=True,
@@ -35,64 +36,85 @@ def process_shorts_with_progress(
         for i, short in enumerate(recommendation.shorts):
             pbar.set_description(f"Processing short {i+1}/{len(recommendation.shorts)}")
 
-            video_path = video_cutter.create_short_video(
-                input_video=settings.video_path,
-                short=short,
-                output_dir=videos_output_dir,
-                short_index=i,
-                debug=settings.debug,
-                refresh=settings.refresh,
-            )
-            pbar.set_postfix(
-                step="Video cut",
-                title=(
-                    short.title[:20] + "..." if len(short.title) > 20 else short.title
-                ),
-            )
+            if settings.video_effect_strategy == VideoEffectsStrategy.BOTH:
+                strategies = [VideoEffectsStrategy.BASIC, VideoEffectsStrategy.CROP]
+                use_suffix = True
+            else:
+                strategies = [settings.video_effect_strategy]
+                use_suffix = False
 
-            final_path = video_effect_service.apply_effects(
-                short,
-                settings,
-                video_path,
-                settings.video_effect_strategy,
-                videos_output_dir,
-                short_index=i,
-            )
-            pbar.set_postfix(
-                step="Effects applied",
-                title=(
-                    short.title[:20] + "..." if len(short.title) > 20 else short.title
-                ),
-            )
-            video_path.unlink(missing_ok=True)
-            final_path.rename(video_path)
-
-            # Upload to YouTube if enabled
-            if youtube_service:
+            for strategy in strategies:
+                suffix = f"_{strategy.value}" if use_suffix else ""
+                
+                # Check if final output video already exists and refresh is disabled
+                expected_filename = f"short_{i + 1}_{short.start_time:.0f}s-{short.end_time:.0f}s{suffix}.mp4"
+                expected_path = videos_output_dir / expected_filename
+                if expected_path.exists() and not settings.refresh:
+                    log.info(f"Short video already exists, skipping strategy {strategy.value} for short {i+1}: {expected_path}")
+                    pbar.update(1)
+                    continue
+                
+                video_path = video_cutter.create_short_video(
+                    input_video=settings.video_path,
+                    short=short,
+                    output_dir=videos_output_dir,
+                    short_index=i,
+                    debug=settings.debug,
+                    refresh=settings.refresh,
+                    remove_silence=False,
+                    remove_silence_padding=settings.remove_silence_padding,
+                    suffix=suffix,
+                )
                 pbar.set_postfix(
-                    step="Uploading",
+                    step=f"Video cut ({strategy.value})",
                     title=(
-                        short.title[:20] + "..."
-                        if len(short.title) > 20
-                        else short.title
+                        short.title[:20] + "..." if len(short.title) > 20 else short.title
                     ),
                 )
 
-                youtube_service.upload_video(
+                final_path = video_effect_service.apply_effects(
+                    short=short,
+                    settings=settings,
                     video_path=video_path,
-                    title=short.title,
-                    description=short.description,
-                    tags=short.tags,
-                    privacy=settings.youtube_privacy,
+                    strategy=strategy,
+                    output_dir=videos_output_dir,
+                    short_index=i,
                 )
+                pbar.set_postfix(
+                    step=f"Effects applied ({strategy.value})",
+                    title=(
+                        short.title[:20] + "..." if len(short.title) > 20 else short.title
+                    ),
+                )
+                video_path.unlink(missing_ok=True)
+                final_path.rename(video_path)
 
-            pbar.update(1)
-            pbar.set_postfix(
-                step="Complete",
-                title=(
-                    short.title[:20] + "..." if len(short.title) > 20 else short.title
-                ),
-            )
+                # Upload to YouTube if enabled
+                if youtube_service:
+                    pbar.set_postfix(
+                        step=f"Uploading ({strategy.value})",
+                        title=(
+                            short.title[:20] + "..."
+                            if len(short.title) > 20
+                            else short.title
+                        ),
+                    )
+
+                    youtube_service.upload_video(
+                        video_path=video_path,
+                        title=f"{short.title} ({strategy.value.capitalize()})",
+                        description=short.description,
+                        tags=short.tags,
+                        privacy=settings.youtube_privacy,
+                    )
+
+                pbar.update(1)
+                pbar.set_postfix(
+                    step=f"Complete ({strategy.value})",
+                    title=(
+                        short.title[:20] + "..." if len(short.title) > 20 else short.title
+                    ),
+                )
 
 
 def main():

@@ -5,6 +5,7 @@ from ffmpeg.nodes import Stream
 from shorts_creator.assets.fonts import get_font_path
 from pysubs2 import SSAFile, SSAEvent, SSAStyle, Alignment, Color
 from shorts_creator.domain.models import YouTubeShortWithSpeech
+from shorts_creator.pipeline.video_cutter import merge_and_pad_segments
 
 
 class VideoEffect(ABC):
@@ -49,6 +50,35 @@ class VideoRatioConversionEffect(VideoEffect):
         v = v.filter(
             "pad", self.target_w, self.target_h, "(ow-iw)/2", "(oh-ih)/2", "black"
         )
+
+        return [v, a]
+
+
+class VideoRatioCropEffect(VideoEffect):
+    def __init__(self, target_w: int, target_h: int, crop_x_percent: int = 50):
+        self.target_w = target_w
+        self.target_h = target_h
+        self.crop_x_percent = crop_x_percent
+
+    def apply(self, video_stream: Stream) -> list[Stream]:
+        v = video_stream.video
+        a = video_stream.audio
+
+        target_ratio = self.target_w / self.target_h
+
+        # Calculate horizontal crop offset based on the percent (0 to 100)
+        crop_x_expression = f"(iw-out_w)*{self.crop_x_percent/100.0}"
+
+        # Center crop horizontally based on expression and vertically in the center
+        v = v.filter(
+            "crop",
+            f"if(gt(iw/ih,{target_ratio}),ih*{target_ratio},iw)",
+            f"if(gt(iw/ih,{target_ratio}),ih,iw/{target_ratio})",
+            crop_x_expression,
+            "(ih-out_h)/2"
+        )
+        # Scale to final target width and height
+        v = v.filter("scale", self.target_w, self.target_h)
 
         return [v, a]
 
@@ -259,24 +289,29 @@ class CaptionsEffect(VideoEffect):
         self,
         youtube_short: YouTubeShortWithSpeech,
         output_dir: Path,
-        short_index: int,
-        font_name: str = "Comic Neue Bold",
-        font_size: int = 100,
+        short_index: int | str,
+        font_name: Optional[str] = None,
+        font_size: Optional[int] = None,
         font_color: tuple[int, int, int] = (255, 255, 255),
         outline_color: tuple[int, int, int] = (0, 0, 0),
         outline_width: float = 5,
-        margin_bottom: int = 150,
+        margin_bottom: int = 250,
         max_chars_per_line: int = 20,
         alignment: Alignment = Alignment.BOTTOM_CENTER,
         target_w: int = 1080,
         target_h: int = 1920,
-        highlight_color: tuple[int, int, int] = (255, 255, 0),
+        highlight_color: Optional[tuple[int, int, int]] = None,
         dim_color: tuple[int, int, int] = (255, 255, 255),
-        max_words_per_line=10,
+        max_words_per_line: Optional[int] = None,
         debug: bool = False,
     ):
-        self.youtube_short = youtube_short
-        self.font_size = font_size
+        import os
+
+        # Exposed environment variables for user configuration (classic Shorts styling)
+        self.font_name = font_name or os.getenv("YOUTUBE_SHORTS_CAPTIONS_FONT_NAME", "roboto-bold")
+        self.font_size = font_size or int(os.getenv("YOUTUBE_SHORTS_CAPTIONS_FONT_SIZE", "75"))
+        self.max_words_per_line = max_words_per_line or int(os.getenv("YOUTUBE_SHORTS_CAPTIONS_MAX_WORDS_PER_LINE", "3"))
+
         self.font_color = font_color
         self.outline_color = outline_color
         self.outline_width = outline_width
@@ -285,11 +320,19 @@ class CaptionsEffect(VideoEffect):
         self.alignment = alignment
         self.target_w = target_w
         self.target_h = target_h
-        self.highlight_color = highlight_color
+
+        # Determine active highlight color (can be disabled by setting to 'white')
+        highlight_env = os.getenv("YOUTUBE_SHORTS_CAPTIONS_HIGHLIGHT_COLOR", "yellow").lower()
+        if highlight_env in ("white", "none", "no"):
+            self.highlight_color = (255, 255, 255)
+        elif highlight_env == "green":
+            self.highlight_color = (0, 255, 0)
+        else: # yellow or custom
+            self.highlight_color = highlight_color or (255, 255, 0)
+
         self.dim_color = dim_color
-        self.font_name = font_name
+        self.youtube_short = youtube_short
         self.output_path = output_dir / f"short_{short_index}_captions.ass"
-        self.max_words_per_line = max_words_per_line
         self.debug = debug
 
     def _create_word_highlight(self, words: List[str], highlight_idx: int) -> str:
@@ -398,3 +441,48 @@ class CaptionsEffect(VideoEffect):
         a = video_stream.audio
         v = v.filter("subtitles", str(self.output_path))
         return [v, a]
+
+
+class SilenceRemovalEffect(VideoEffect):
+    def __init__(
+        self,
+        speech_segments: list,
+        start_time: float,
+        end_time: float,
+        padding: float,
+    ):
+        self.speech_segments = speech_segments
+        self.start_time = start_time
+        self.end_time = end_time
+        self.padding = padding
+
+    def apply(self, video_stream: Stream) -> list[Stream]:
+        import ffmpeg
+        import logging
+        log = logging.getLogger(__name__)
+
+        log.info("Applying silence removal (jump cuts) after effects and captions")
+        active_ranges = merge_and_pad_segments(
+            self.speech_segments, self.start_time, self.end_time, padding=self.padding
+        )
+
+        clips = []
+        for start, end in active_ranges:
+            rel_start = max(0.0, start - self.start_time)
+            rel_end = max(0.1, end - self.start_time)
+            duration = rel_end - rel_start
+
+            v_seg = (
+                video_stream.video
+                .filter("trim", start=rel_start, duration=duration)
+                .filter("setpts", "PTS-STARTPTS")
+            )
+            a_seg = (
+                video_stream.audio
+                .filter("atrim", start=rel_start, duration=duration)
+                .filter("asetpts", "PTS-STARTPTS")
+            )
+            clips.extend([v_seg, a_seg])
+
+        merged = ffmpeg.concat(*clips, v=1, a=1).node
+        return [merged[0], merged[1]]

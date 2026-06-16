@@ -19,6 +19,8 @@ class AppSettings(BaseSettings):
     speed_factor: float = 1.35
     whisper_model_size: Literal["medium", "large"] = "medium"
     video_effect_strategy: VideoEffectsStrategy
+    remove_silence: bool = False
+    remove_silence_padding: float = 0.05
     debug: bool
     # YouTube upload settings
     youtube_upload: bool = False
@@ -90,6 +92,20 @@ def parse_args() -> AppSettings:
         choices=["private", "public", "unlisted"],
         help="YouTube video privacy setting",
     )
+    parser.add_argument(
+        "-rs",
+        "--remove-silence",
+        action="store_true",
+        default=False,
+        help="Remove silences between speech segments (jump cuts)",
+    )
+    parser.add_argument(
+        "-rsp",
+        "--silence-padding",
+        type=float,
+        default=0.05,
+        help="Padding in seconds to keep around speech segments when removing silence",
+    )
     args = parser.parse_args()
     return AppSettings(
         refresh=args.no_refresh,
@@ -101,4 +117,6 @@ def parse_args() -> AppSettings:
         debug=args.debug,
         youtube_upload=args.upload,
         youtube_privacy=args.youtube_privacy,
+        remove_silence=args.remove_silence,
+        remove_silence_padding=args.silence_padding,
     )  # type: ignore

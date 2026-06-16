@@ -67,6 +67,9 @@ def apply_effects(
         speed_factor=settings.speed_factor,
         data_dir=output_dir,
         short_index=short_index,
+        remove_silence=settings.remove_silence,
+        remove_silence_padding=settings.remove_silence_padding,
+        debug=settings.debug,
     )
 
     output_file = None
